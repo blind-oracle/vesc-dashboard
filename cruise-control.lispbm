@@ -23,6 +23,11 @@
 ;   Cruise cancels itself when the kill switch trips (so the motor does not
 ;   surge when the lanyard is put back), when a fault is reported, or when
 ;   the reverse button changes state.
+;   After the kill switch trips the cruise button is locked out. Presses made
+;   while the kill switch is active are ignored. Once it is cleared, the
+;   button has to be released and pressed again before cruise can engage, so
+;   in hold mode keeping the button held through the trip does nothing.
+;   Cruise also never engages while a fault is active.
 ;
 ; Wiring
 ;   Momentary pushbutton between the chosen pin and GND. HALL1/2/3 on the
@@ -81,11 +86,17 @@
 (def held-duty 0.0)
 (def held-erpm 0.0)
 (def cc-prev nil)
+(def cc-lock nil)           ; t = kill switch tripped, cruise can't engage until the button is released
 (def rev-prev (pressed rev-pin))
 
 (defun set-cruise (s) {
     (if (and debug (not (eq s cruise))) (print (list 'cruise s 'duty held-duty)))
     (setq cruise s)
+})
+
+(defun set-lock (l) {
+    (if (and debug (not (eq l cc-lock))) (print (list 'lockout l)))
+    (setq cc-lock l)
 })
 
 (defun start-cruise () {
@@ -109,10 +120,21 @@
     (setq rev-prev rev)
 
     (var thr (get-adc-decoded 0))
+    (var killed (kill-active))
 
-    (var cancel (or rev-changed
-                    (kill-active)
-                    (not (= (get-fault) 0))
+    ; Kill-switch lockout: set while the kill switch is active, cleared only
+    ; once it is off AND the button has been seen released. A press that
+    ; starts while killed, or a press held through the trip, can't engage.
+    (if killed
+        (set-lock t)
+        (if (and cc-lock (not cc)) (set-lock nil)))
+
+    ; conditions that stop cruise and also block it from engaging
+    (var safety (or rev-changed
+                    killed
+                    (not (= (get-fault) 0))))
+
+    (var cancel (or safety
                     (if latching
                         (or tap (and (eq cruise 'on) (> thr thr-touch)))
                         (not cc))))
@@ -120,7 +142,8 @@
     (cond
         ((and (not (eq cruise 'off)) cancel)
          (stop-cruise))
-        ((and (eq cruise 'off) tap (> (abs (get-duty)) min-duty))
+        ((and (eq cruise 'off) tap (not cc-lock) (not safety)
+              (> (abs (get-duty)) min-duty))
          (start-cruise))
         ((and (eq cruise 'armed) (< thr thr-idle))
          (set-cruise 'on))
