@@ -2,7 +2,7 @@
 // HAL in src/u8g2_hal_idf.cpp).
 //
 // Screens (include/display_strings_oled.h, OledScreen): MAIN, EFFICIENCY, VESC 1/2,
-// VESC 2/2, PUMP, GNSS, TOTALS, PEAKS, SYS (always last). A short press of PIN_BUTTON shows
+// VESC 2/2, GNSS, TOTALS, PEAKS, SYS (always last). A short press of PIN_BUTTON shows
 // the next screen, a double click (second press within BUTTON_DOUBLE_CLICK_MS) the previous
 // one (both wrapping; with the window on, a single press acts once it has passed), a long
 // press (>= BUTTON_LONG_PRESS_MS) returns to MAIN, and so does SCREEN_AUTO_RETURN_MS without
@@ -406,33 +406,6 @@ static SharedState demo_state(uint32_t now) {
   }
 #endif
 
-#if PUMP_ENABLE
-  // Coolant pump: limits read from a 6.06 VESC; the synthetic temperatures stay well below
-  // their targets, so the loop holds the minimum flow while the motor turns.
-  {
-    VescLimitsState &vl = s.vesc_limits;
-    vl.lim = pump_default_limits();
-    vl.result = MCCONF_OK;
-    vl.sig = 0x2EFD0142u;
-    snprintf(vl.fw, sizeof vl.fw, "6.06");
-    vl.t_ms = stamp;
-    vl.requests = 1u + tsec / 600u;
-    const PumpTargets tg = pump_targets(vl.lim);
-    PumpStatus &p = s.pump;
-    p.mode = PUMP_MODE_RUN;
-    p.why = rpm > (float)PUMP_TURNING_RPM ? PUMP_WHY_TURNING : PUMP_WHY_AFTER_RUN;
-    p.duty_pct = (float)PUMP_MIN_DUTY_PCT;
-    p.limits_vesc = true;
-    p.have_err = true;
-    p.err_c = fmaxf(s.vesc.t.temp_motor - tg.tgt_mot, s.vesc.t.temp_fet - tg.tgt_fet);
-    p.tgt_mot = tg.tgt_mot;
-    p.tgt_fet = tg.tgt_fet;
-    p.derate_mot = tg.derate_mot;
-    p.derate_fet = tg.derate_fet;
-    p.t_ms = stamp;
-  }
-#endif
-
 
 #if DEADMAN_UI_ENABLE
   // Dead-man's switch: two tags aboard and enrolled, their RSSI wandering on slow
@@ -464,9 +437,6 @@ struct DispCtx {
   DisplayStats st;         // counters + flags, mirrored into g_state.disp
   uint8_t screen;          // OledScreen currently selected
   uint32_t last_press_ms;  // last debounced button event (0 = never), for the auto-return timer
-#if PUMP_TACH_ENABLE
-  uint32_t pump_alarms;    // PumpStatus::tach_alarms in the last snapshot: what a press on the pump alarm dismisses
-#endif
 #if PIN_BUTTON >= 0
   Button btn;
 #endif
@@ -567,22 +537,10 @@ static bool poll_button(DispCtx &c, uint32_t now) {
     c.last_press_ms = now ? now : 1u;
     c.st.last_change_ms = now;
     restore_contrast(c, "button");
-    bool dismissed = false;  // a short press / double click that only dismissed the pump alarm
-#if PUMP_TACH_ENABLE
-    // Any press on the pump alarm dismisses it (until the next stall). A short press or a
-    // double click does nothing else; a long one still goes back to MAIN below.
-    if (c.prev.overlay == OVERLAY_PUMP && ev != ButtonEvent::VeryLong) {
-      c.st.pump_ack = c.pump_alarms;
-      dismissed = ev == ButtonEvent::Short || ev == ButtonEvent::Double;
-      changed = true;
-      ESP_LOGI(TAG, "display: pump alarm %lu dismissed", (unsigned long)c.pump_alarms);
-    }
-#endif
     if (ev == ButtonEvent::Short) {
-      if (!dismissed) changed = set_screen(c, (uint8_t)((c.screen + 1u) % SCREEN_COUNT), "short press");
+      changed = set_screen(c, (uint8_t)((c.screen + 1u) % SCREEN_COUNT), "short press");
     } else if (ev == ButtonEvent::Double) {
-      if (!dismissed)
-        changed = set_screen(c, (uint8_t)((c.screen + SCREEN_COUNT - 1u) % SCREEN_COUNT), "double click");
+      changed = set_screen(c, (uint8_t)((c.screen + SCREEN_COUNT - 1u) % SCREEN_COUNT), "double click");
     }
 #if OTA_ENABLE
     // The rest of a hold whose long press (1.5 s in) already went back to MAIN or asked the
@@ -612,7 +570,7 @@ static bool poll_button(DispCtx &c, uint32_t now) {
       deadman_request_reset();
     }
 #endif
-    else changed = set_screen(c, SCREEN_MAIN, "long press") || changed;
+    else changed = set_screen(c, SCREEN_MAIN, "long press");
   }
 #endif
 #if SCREEN_AUTO_RETURN_MS > 0
@@ -639,9 +597,6 @@ static bool frame_tick(DispCtx &c, uint32_t now) {
   now = state_now_ms();
 #endif
   s.disp = c.st;  // the SYS screen shows this task's own counters (the published copy lags one poll)
-#if PUMP_TACH_ENABLE
-  c.pump_alarms = s.pump.tach_alarms;
-#endif
   OledSysInfo info;
   info.uptime_s = now / 1000u;
   info.heap_free = esp_get_free_heap_size();

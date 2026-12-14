@@ -171,7 +171,7 @@ static inline bool vesc_link_fresh(const vesc_telemetry_t *t, uint32_t now_ms, u
 }
 
 // The motor turns: a STATUS_1 within max_age_ms with |mechanical rpm| > min_rpm. Stale data is
-// "not turning" (unknown is never counted). The pump and the motor-hour count use this test.
+// "not turning" (unknown is never counted). The motor-hour count uses this test.
 static inline bool vesc_turning(const vesc_telemetry_t *t, uint32_t now_ms, uint32_t max_age_ms, int motor_poles,
                                 float min_rpm) {
   if (!vesc_fresh(t, VESC_IDX_STATUS_1, now_ms, max_age_ms)) return false;

@@ -11,15 +11,11 @@ u-blox GNSS receiver and a small OLED. It:
   absolute tachometer);
 - **reads ground speed and time** from a u-blox GNSS receiver at 5 Hz;
 - **shows everything on a 128x64 monochrome OLED** (SSD1309 controller, I2C) as
-  nine screens paged by a push button (click: next, double click: previous);
+  eight screens paged by a push button (click: next, double click: previous);
 - **keeps a trip log:** integrates speed and energy, with the boat's efficiency
   in Wh per nautical mile (or km);
 - **keeps an hour meter in flash:** motor running hours, powered hours, lifetime
-  distance and energy (section 4 "Lifetime totals");
-- **runs the motor's coolant pump** by PWM from the VESC temperatures, with
-  targets taken from the VESC's own temperature limits. It also watches the
-  pump's tach wire, so a stalled, unpowered or unplugged pump raises an alarm
-  and runs at full duty (section 7).
+  distance and energy (section 4 "Lifetime totals").
 
 **Hardware.** Built for the Waveshare ESP32-S3-Zero with:
 
@@ -27,12 +23,8 @@ u-blox GNSS receiver and a small OLED. It:
 - any 2.42" or 1.54" SSD1309 module switched to I2C mode;
 - any receiver that speaks UBX (u-blox 6/7, M8, M9, M10 or a compatible clone).
 
-**On the CAN bus** the firmware acknowledges frames and transmits only read
-requests:
-
-- a 7-byte `COMM_GET_VALUES_SELECTIVE` every `VESC_POLL_MS` (1 s);
-- for the pump, a 3-byte `COMM_GET_MCCONF` at link-up and every 10 minutes.
-
+**On the CAN bus** the firmware acknowledges frames and transmits exactly one
+thing: a 7-byte `COMM_GET_VALUES_SELECTIVE` request every `VESC_POLL_MS` (1 s).
 It never sends a command or a setting; `-DVESC_POLL_MS=0` makes it strictly
 passive (ACK only).
 
@@ -62,7 +54,6 @@ passive (ACK only).
 - [6. Display behaviour](#6-display-behaviour)
 - [7. Building, flashing, testing](#7-building-flashing-testing)
   - [Over-the-air update](#over-the-air-update)
-  - [Coolant pump](#coolant-pump)
   - [Troubleshooting](#troubleshooting)
 - [8. Changing pins and tunables](#8-changing-pins-and-tunables)
 - [9. Passivity and safety notes](#9-passivity-and-safety-notes)
@@ -70,7 +61,7 @@ passive (ACK only).
 
 ## 1. What it does
 
-Six FreeRTOS tasks (tick 1 ms; the dead-man builds add `deadmanTask`, the `ble`
+Five FreeRTOS tasks (tick 1 ms; the dead-man builds add `deadmanTask`, the `ble`
 task and the two NimBLE tasks). Priorities guarantee that CAN reception is never
 starved by a frame push or by a stuck I2C bus (50 ms timeout per transaction).
 
@@ -96,7 +87,6 @@ core 1 (`TASK_CORE_RADIO` / `TASK_CORE_APP`; `sdkconfig.defaults` and
 | `gnssTask` | `TASK_PRIO_GNSS` = 5 | 4096 |
 | `displayTask` | `TASK_PRIO_DISP` = 2 | 6144 (`OLED_TASK_STACK`) |
 | `tripTask` | `TASK_PRIO_TRIP` = 3 | 6144 (`TRIP_TASK_STACK`) |
-| `pumpTask` | `TASK_PRIO_PUMP` = 3 | 3072 (`PUMP_TASK_STACK`) |
 | `deadmanTask` | `TASK_PRIO_DEADMAN` = 7 | 2560 (`DEADMAN_TASK_STACK`) |
 | `ble` task | `TASK_PRIO_BLE` = 4 | 4096 (`BLE_TASK_STACK`) |
 | supervisor loop | 1 | 8192 (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`) |
@@ -142,21 +132,6 @@ What each one does:
 - Owns no peripheral but the NVS record, never logs, and is not watched by the
   watchdog.
 
-**`pumpTask`** (`src/pump.cpp`, every build with `PIN_PUMP_PWM`)
-
-Every `PUMP_PERIOD_MS` (500 ms):
-
-- in: the VESC's motor and MOSFET temperatures and the limits read with
-  `COMM_GET_MCCONF`;
-- in: the FG pulse count from the PCNT (`PIN_PUMP_TACH`);
-- the pure tach logic in `include/pump_tach.h` (rpm, STALL / NO TACH / RUNS AT
-  0%) and the pure controller in `include/pump_logic.h` (PID, start/stop, blind,
-  derating and stall rules);
-- out: the LEDC duty on `PIN_PUMP_PWM`;
-- `g_state.pump` published (section 7, "Coolant pump").
-
-Never logs; the supervisor does.
-
 **`deadmanTask`** (`src/deadman.cpp`, `deadman` env only)
 
 Every `DEADMAN_TICK_MS` (20 ms):
@@ -184,13 +159,12 @@ it.
 
 **supervisor loop in `app_main()`** (`src/main.cpp`)
 
-- sole Task-WDT subscriber (`WDT_TIMEOUT_MS`), fed only while the CAN, GNSS,
-  display and pump heartbeats (and in a dead-man build the dead-man's) are
-  fresh;
+- sole Task-WDT subscriber (`WDT_TIMEOUT_MS`), fed only while the CAN, GNSS
+  and display heartbeats (and in a dead-man build the dead-man's) are fresh;
 - the trip and `ble` tasks do not gate it (the dead-man watches the `ble`
   heartbeat itself and reports `NO RADIO`);
 - 1 Hz VESC and GNSS log lines;
-- 5 s TRIP, DM and PUMP lines (`LOG_TRIP_MS`, `LOG_DEADMAN_MS`, `LOG_PUMP_MS`);
+- 5 s TRIP and DM lines (`LOG_TRIP_MS`, `LOG_DEADMAN_MS`);
 - the 60 s TOTALS and PEAKS lines (`LOG_TOTALS_MS`, `LOG_PEAKS_MS`) and a line
   per totals save;
 - 10 s SYS line with the display, button and poll counters and the BLE scan
@@ -202,7 +176,7 @@ it.
 ```
  VESC and GNSS into g_state (one mutex):
 
-   VESC --CAN--> transceiver -> TWAI ISR -> RX queue (128 frames) -> canTask
+   VESC --CAN--> transceiver -> TWAI ISR -> RX queue (64 frames) -> canTask
         <------- 1 request frame / s (single shot) <---------------- canTask
    GNSS --UART-> UART1 ISR -> 2048 B ring -------------------------> gnssTask
         <------- UBX configuration: 115200 baud, 5 Hz NAV-PVT <----- gnssTask
@@ -226,13 +200,6 @@ it.
    BLE tag ~adv~> NimBLE host (gap_cb): volatile timestamp -> deadmanTask
                   -> PIN_DEADMAN_CUT
 
- Coolant pump:
-
-   g_state (temperatures, mcconf limits) -> pumpTask (500 ms)
-       -> LEDC 25 kHz -> GPIO6 -> N-MOSFET -> pump PWM wire
-   pump FG wire -> Schottky stage -> GPIO11 -> PCNT -> pumpTask (rpm, stall)
-       -> g_state.pump -> PUMP page / pump alarm
-
  Lifetime totals:
 
    tripTask -> totals (record loaded at boot + this boot)
@@ -253,8 +220,8 @@ where 0 means "never received" and all age arithmetic is wrap-safe.
 - `include/config.h`: every pin and tunable; the only file you normally edit.
 - `include/shared_state.h`, `src/shared_state.cpp`: `g_state` (`vesc`,
   `vesc_ext`, `can`, `gnss`, `trip`, `disp`, plus `totals` with `TOTALS_ENABLE`,
-  `deadman` with `DEADMAN_UI_ENABLE`, `ota` with `OTA_ENABLE`, and `vesc_limits`
-  / `pump` with `PUMP_ENABLE`), mutex, snapshots, heartbeats, `fresh()`.
+  `deadman` with `DEADMAN_UI_ENABLE` and `ota` with `OTA_ENABLE`), mutex,
+  snapshots, heartbeats, `fresh()`.
 - `include/nvs_util.h`: NVS bring-up shared by the lifetime totals, the BLE
   controller and update mode's Wi-Fi.
 - `src/main.cpp`: `app_main()`: start-up and the supervisor loop (a smaller one
@@ -263,10 +230,6 @@ where 0 means "never received" and all age arithmetic is wrap-safe.
 **VESC**
 
 - `include/vesc_status.h`: header-only VESC STATUS_1..6 decoder (framework-free,
-  unit-tested).
-- `include/vesc_mcconf.h`: the VESC's temperature limits out of a
-  `COMM_GET_MCCONF` reply (per-firmware layouts by `MCCONF_SIGNATURE`), the
-  derating point, and the read scheduler both links share (framework-free,
   unit-tested).
 - `include/vesc_getvalues.h`: header-only codec for active polling: request
   builder, `FILL_RX_BUFFER` / `PROCESS_RX_BUFFER` reassembly, CRC-16/XMODEM,
@@ -303,9 +266,8 @@ where 0 means "never received" and all age arithmetic is wrap-safe.
 - `include/display.h`: `display_start()`, the display task's one entry point
   (implemented by `src/display_oled.cpp`).
 - `include/display_strings_oled.h`: pure builders of all OLED screens,
-  unit-tested: nine with the pump and the totals, one less without each, plus
-  the dead-man row and alarm of a `deadman` build, the pump alarm and the FW
-  UPDATE / UPDATE REFUSED overlays (character budgets, stale -> `--`, UTC ->
+  unit-tested: eight with the totals, seven without, plus the dead-man row and
+  alarm of a `deadman` build and the FW UPDATE / UPDATE REFUSED overlays (character budgets, stale -> `--`, UTC ->
   local clock).
 - `include/button_logic.h`: the button's gesture decoder: debounce, short
   press, double click, long and very long hold (framework-free, unit-tested).
@@ -316,7 +278,7 @@ where 0 means "never received" and all age arithmetic is wrap-safe.
 - `components/u8g2/`: u8g2 library (git submodule, tag 2.37.1): fonts, frame
   buffer, SSD1309 init sequence; only the referenced fonts are linked.
 
-**Dead-man's switch, update, pump**
+**Dead-man's switch, update**
 
 - `include/ble_scan.h`, `src/ble_scan.cpp`: the dead-man's radio (the only file
   that includes NimBLE): NVS + NimBLE host init, the scan callback that
@@ -327,13 +289,6 @@ where 0 means "never received" and all age arithmetic is wrap-safe.
   point and upload server, the probation of a new image. The entry gate (motor
   turning, boat moving, dead-man alarm) is the framework-free, unit-tested
   `ota_logic.h`. Inline no-ops when `OTA_ENABLE` is 0.
-- `include/pump.h`, `include/pump_logic.h`, `include/pump_tach.h`,
-  `src/pump.cpp`: coolant pump (section 7): LEDC PWM output with its fail-safe,
-  the PCNT tach input, the pump task, the handler for the `COMM_GET_MCCONF`
-  replies both links pass on. The controller itself (targets, modes, PID) and
-  the tach verdicts (rpm window, stall, no signal, runs at 0 %) are the
-  framework-free, unit-tested `pump_logic.h` and `pump_tach.h`. Inline no-ops
-  when `PUMP_ENABLE` is 0.
 
 **Build**
 
@@ -346,10 +301,10 @@ where 0 means "never received" and all age arithmetic is wrap-safe.
 **Tests**
 
 - `test/test_vesc/`, `test/test_vesc_getvalues/`, `test/test_vesc_uart/`,
-  `test/test_vesc_mcconf/`, `test/test_ubx/`, `test/test_trip/`,
-  `test/test_display_strings_oled/`, `test/test_deadman/`,
-  `test/test_ble_addr/`, `test/test_pump/`, `test/test_pump_tach/`,
-  `test/test_totals/`: Unity tests (one `test_main.cpp` each, 290 test cases),
+  `test/test_ubx/`, `test/test_trip/`, `test/test_display_strings_oled/`,
+  `test/test_button/`, `test/test_deadman/`, `test/test_ble_addr/`,
+  `test/test_peaks/`, `test/test_totals/`: Unity tests (one `test_main.cpp`
+  each, 255 test cases),
   run on the host with `pio test -e native`.
 
 ## 2. Hardware and wiring
@@ -411,12 +366,9 @@ Its pinout labels GPIO *n* as GP*n*. Every pin in use is on the front edge.
   regulated 5 V on the boat), never from the S3-Zero's 3V3; every GND is
   commoned. The S3-Zero itself runs from USB-C (also the console) or 5 V on its
   5V pin; the OLED and the GNSS module take 3V3 from the board.
-- **Free pins:**
-  - GP12 and GP13 on the front edge and the GP14..16 pads at the bottom are not
-    used by anything, and neither is GP1 outside a `deadman` build (it is the
-    dead-man cut there).
-  - GP6 drives the coolant pump stage ("Coolant pump" below) and GP11 reads the
-    pump's tach ("Pump tach (FG)" below).
+- **Free pins:** GP6, GP11, GP12 and GP13 on the front edge and the GP14..16
+  pads at the bottom are not used by anything, and neither is GP1 outside a
+  `deadman` build (it is the dead-man cut there).
 - **Alternatives:**
   - the on-board BOOT button with `-DPIN_BUTTON=0`;
   - `-DPIN_OLED_RST=-1` when RES is tied high on the module.
@@ -432,8 +384,6 @@ Its pinout labels GPIO *n* as GP*n*. Every pin in use is on the front edge.
 | GNSS RX | 4 | `PIN_GNSS_RX` | GNSS module TX |
 | GNSS TX | 5 | `PIN_GNSS_TX` | GNSS module RX |
 | LED | 21 | `PIN_LED` | on-board WS2812, nothing to wire |
-| Pump PWM | 6 | `PIN_PUMP_PWM` | gate (or base) of the pump's transistor stage |
-| Pump tach | 11 | `PIN_PUMP_TACH` | the FG input stage's node, through 1 kOhm |
 | Dead-man cut | 1 | `PIN_DEADMAN_CUT` | VESC ADC2, open drain (section 5; `deadman` builds only) |
 
 - `PIN_OLED_RST` is optional: -1 = not wired.
@@ -441,8 +391,6 @@ Its pinout labels GPIO *n* as GP*n*. Every pin in use is on the front edge.
 - `PIN_LED`: the on-board WS2812 blinks green at 1 Hz while VESC data is fresh
   and red at 0.2 Hz while it is not, at `LED_WS2812_LEVEL` (16 of 255). It is
   driven by the RMT peripheral (`src/status_led.cpp`).
-- `PIN_PUMP_PWM`: -1 = no pump; the stage is in "Coolant pump" below.
-- `PIN_PUMP_TACH`: -1 = no tach; the stage is in "Pump tach (FG)" below.
 - Every pin is an `#ifndef` default in `config.h`, so `-D` overrides work
   (section 8).
 
@@ -567,301 +515,6 @@ Module TX -> GPIO4, module RX <- GPIO5, VCC 3V3, GND.
 Some breakout boards take 5 V in and regulate it down but keep 3.3 V logic; a
 few have 5 V logic. Check the datasheet: the S3 pins are not 5 V tolerant.
 
-### Coolant pump (Kamoer KDLP1200-B12-T)
-
-The pump is a 12 V brushless diaphragm pump with four wires:
-
-- red: +12 V;
-- black: GND;
-- white: PWM speed input;
-- yellow: tach (FG: "speed feedback, 1 pulse/revolution" in Kamoer's manuals for
-  its brushless pumps, output type undocumented; wiring in "Pump tach (FG)"
-  below).
-
-Kamoer's manuals for the pumps of this family specify the PWM input as **5 V
-amplitude, 10..30 kHz**, 0..10 % duty = stopped, 11..100 % = the speed range,
-and the same wire also takes a 0..5 V analog level.
-
-For full speed without a controller Kamoer ties the white wire to +V, so the
-input tolerates 12 V; whether it has a pull-up of its own is not documented.
-
-**A 3.3 V GPIO cannot drive it directly.**
-
-- Driven straight from the pin, the input sees 3.3 V where it expects 5 V: read
-  as a level that is about 66 % speed, and against 5 V CMOS thresholds (0.7 x 5
-  V = 3.5 V) maybe not "high" at all.
-- And should the pump pull its input up to 5 V or 12 V, a pin that is not 5 V
-  tolerant would feed that into the ESP32's 3.3 V rail.
-
-One logic-level N-MOSFET solves both:
-
-```
-                                         N-MOSFET, logic level:
-                                         2N7002 / BSS138 / AO3400
- GPIO6 (PIN_PUMP_PWM) ---[100R]--+-- G
-                                 |
-                              [10k]          +5 V (12 V works too)
-                                 |             |
- GND ----------------------------+--- S      [4.7k]
-                                               |
-                                      D -------+------ pump white (PWM)
-
- +12 V --[fuse 2 A]-- pump red
- pump black -- GND (common with the ESP32's)
- pump yellow: not connected
-```
-
-- **The stage inverts** (GPIO high = MOSFET on = wire low = slower). The
-  firmware undoes that with the LEDC channel's `output_invert`
-  (`PUMP_PWM_INVERT 1`); a non-inverting 5 V buffer (74AHCT1G125 at 5 V) would
-  need `PUMP_PWM_INVERT 0`.
-- **It fails safe:** whenever the firmware is not driving the pin (unpowered, in
-  reset, the bootloader, a crash, a failed PWM setup) the 10 k pull-down keeps
-  the MOSFET off and the wire is pulled high, so the pump runs at **full
-  speed**. The 10 k (not 100 k) also outweighs the pin's own weak pull-ups at
-  reset. On power-up the pump therefore runs flat out for the ~0.3 s until
-  `setup()` stops it.
-- **A BC337** (or another small NPN) can replace the MOSFET with no firmware
-  change, but with different resistor values and a different pinout: see "BC337
-  instead of the MOSFET" below.
-- **PWM:** 25 kHz (`PUMP_PWM_FREQ_HZ`, inside Kamoer's range and above hearing),
-  10-bit LEDC. The pump draws up to ~1.7 A (20 W): feed it from the boat's 12 V
-  through its own fuse, never from the dashboard's 5 V.
-- **Before wiring it up,** measure the white wire against black with the pump
-  powered and nothing connected: 0 V = no pull-up of its own, 5 V or 12 V =
-  there is one (fine for this stage). Then use `PUMP_FORCE_DUTY_PCT` to find
-  where it really starts (section 7, "Coolant pump").
-
-#### BC337 instead of the MOSFET
-
-The stage works the same way: it inverts (`PUMP_PWM_INVERT 1` stays), and it
-fails to full speed. You need the transistor and three 4.7 kOhm resistors (1/4 W
-is plenty: none of them dissipates more than ~30 mW).
-
-```
-                                     +5 V  (VESC 5 V pin, or the
-                                     |      pump's fused +12 V)
-                                 [R3 4.7k]   pull-up
-                                     |
-                                     +--------> pump white (PWM)
-                                     |
-                                     |  C (leg 1)
-                                   |/
- GPIO6 ----[R1 4.7k]---+-----------|           Q1: BC337, NPN, TO-92
- (PIN_PUMP_PWM)        | B (leg 2) |\
-                       |             v  E (leg 3)
-                   [R2 4.7k]         |
-                       |             |
- GND ------------------+-------------+--------> pump black, boat 12 V negative
-                                                (one common ground)
-
- boat +12 V --[fuse 2 A]----------------------> pump red
-                                                pump yellow (FG): not connected
-```
-
-On the legs (TO-92, flat printed face towards you, legs down: **C B E** from
-left to right):
-
-```
- .-----------.
- |   BC337   |   flat, printed face towards you, legs down
- |    -25    |
- '-----------'
-   |   |   |
-   C   B   E
-   |   |   |
-   |   |   +----------+------- GND: ESP32 GND, pump black, boat 12 V negative
-   |   |              |
-   |   +---[R2 4.7k]--+     R2 straight across legs B and E
-   |   |
-   |   +---[R1 4.7k]---------- GPIO6 (PIN_PUMP_PWM)
-   |
-   +-------[R3 4.7k]---------- +5 V (VESC 5 V pin) or the pump's fused +12 V
-   |
-   +-------------------------- pump white (PWM)
-```
-
-What each node does in the three states:
-
-|  | Pin high | Pin low | Not driven |
-|---|---|---|---|
-| GPIO6 | 3.3 V, sources ~0.55 mA | 0 V | open, or the internal ~45 kOhm pull-up |
-| Base (leg 2) | ~0.7 V, ~0.4 mA in | 0 V | 0..0.29 V |
-| BC337 | saturated | off | off |
-| White wire | ~0.1 V | +5 V through R3 | +5 V |
-| Pump | reads "stop" for that part | reads "run" for that part | **full speed** (fail-safe) |
-
-- **Pin high:** firmware running, pin high (the inverted "off" part of each
-  period).
-- **Pin low:** firmware running, pin low (the commanded duty).
-- **Not driven:** unpowered, in reset, bootloader, crash, failed PWM setup.
-
-The parts:
-
-- **R1, base resistor, 4.7 kOhm** (2.2..4.7 kOhm; never the MOSFET's 100 Ohm,
-  which would pull ~26 mA out of the pin).
-  - With the pin high, R1 carries (3.3 - 0.7) V / 4.7 kOhm = 0.55 mA. R2 takes
-    0.15 mA of that, so ~0.4 mA flows into the base.
-  - That saturates the BC337 hard (hFE 100 or more) for the 1.1 mA through R3,
-    or 2.6 mA with a 12 V pull-up, and still covers a few mA from a pull-up
-    inside the pump.
-  - The wire then sits at ~0.1 V, well under the pump's 0.5 V stop level.
-- **R2, base to emitter, 4.7 kOhm, soldered right at the legs. Do not leave it
-  out or raise it to 10 kOhm.** During reset, the pin's ~45 kOhm internal
-  pull-up, R1 and R2 form a divider.
-  - With 4.7 kOhm the base sits at 3.3 V x 4.7 / (45 + 4.7 + 4.7) = 0.29 V, far
-    below conduction.
-  - With 10 kOhm it sits at 0.55 V. A BC337 already conducts some current there,
-    and its turn-on voltage falls ~2 mV per degree C. In a warm engine room that
-    can pull the 1 mA pull-up part or all of the way down, so the pump slows or
-    stops while the ESP32 resets, the opposite of the fail-safe.
-  - With no R2 at all, the pull-up's ~50 uA turns the transistor fully on.
-- **R3, pull-up, 4.7 kOhm.** Connect it to the VESC's 5 V pin (the same rail as
-  the CAN transceiver) or to the pump's fused +12 V (Kamoer's input takes 12 V:
-  2.6 mA, 31 mW).
-- **Other NPNs:** BC338, BC547 and BC548 have the same **C B E** pinout and work
-  with the same values. 2N3904, 2N2222A and PN2222A are **E B C**: same circuit,
-  but the legs are mirrored.
-
-Things to know:
-
-- **Two small delays:** the BC337's turn-off delay (storage time, ~0.5 us when
-  saturated) and the rise of the white wire through R3 (4.7 kOhm times the
-  cable's capacitance, ~0.5 us per metre).
-  - Both shorten each high pulse, by ~1..3 % of the 40 us period in total, so
-    the pump runs a hair slower than commanded.
-  - The temperature loop absorbs that, and the commissioning sweep (section 7)
-    sizes `PUMP_MIN_DUTY_PCT` on the real stage either way.
-  - Mount the stage at the dashboard end, so the GPIO trace is short and only
-    the white wire runs to the pump.
-- **Ground:** the white wire's level is measured against the pump's black wire.
-  Run the pump's red and black wires straight to the boat's 12 V supply, and
-  join the dashboard's GND to that same negative. That way the pump's 1.7 A does
-  not flow through the dashboard's ground wire, where its voltage drop would add
-  to the 0.1 V low level.
-
-**Bench checks before the first run:**
-
-1. Before soldering, use the meter's diode test with the red probe on B: black
-   on E and black on C both read 0.6..0.7 V (B-E a little higher). Every other
-   pair reads open.
-2. ESP32 not connected (R1's free end open), pump on 12 V: the white wire reads
-   ~5 V and the pump runs at full speed. Touch R1's free end to 3V3: the wire
-   drops below 0.2 V and the pump stops.
-3. Everything connected: hold the board's RST button. The pump must go to full
-   speed and stay there until you release it. This is the check that R2 is
-   right.
-
-#### Pump tach (FG)
-
-The yellow wire tells the firmware whether the pump really turns (section 7,
-"The tach").
-
-Kamoer does not document whether FG is open collector or push-pull, or at what
-voltage, so the stage below works with all of them and the pin never sees more
-than 3.3 V.
-
-Both stages sit in the dashboard enclosure; only the four pump wires leave it:
-
-```
- +---------- dashboard enclosure -----------+           Kamoer KDLP1200-B12-T
- | Waveshare ESP32-S3-Zero                  |              +--------------+
- |                                          |              |              |
- |                                          |              |              |
- | GPIO6 ---> PWM stage: R1 R2 Q1 R3 -------+--- white --->| white  PWM   |
- |            (section 2)                   |   (PWM in)   |              |
- |                                          |              |              |
- | GPIO11 <-- tach stage: R4 R5 C1 D1 <-----+<-- yellow ---| yellow FG    |
- |            (below)                       |   (FG out)   |              |
- |                                          |              |              |
- | 3V3 ------> R5 (tach pull-up)            |              |              |
- | VESC 5 V -> R3 (PWM pull-up;             |              |              |
- |             a wire from the VESC)        |              |              |
- | GND --+                                  |              |              |
- +-------|----------------------------------+              |              |
-         |                                                 |              |
- ========+== boat 12 V negative bus =======================| black  GND   |
-             (dashboard GND and pump black                 |              |
-              meet here)                                   |              |
- boat +12 V ---[fuse 2 A]-------------------- red (+12 V) >| red    +12 V |
-                                                           +--------------+
-```
-
-The tach stage:
-
-```
-                        3V3 (board pin)
-                        |
-                    [R5 10k]   pull-up
-                        |
- GPIO11 ----[R4 1k]-----+----------+----->|-----> pump yellow (FG)
- (PIN_PUMP_TACH)          node     |  D1 BAT85, Schottky
-                                   |  A ->| K   K = band, towards the pump
-                               [C1 1nF]
-                                   |
- GND ------------------------------+------------> pump black /
-                                                  boat 12 V negative
-```
-
-Parts and their connections (the "node" is where R4, R5, C1 and D1's anode
-meet):
-
-| Part | Value / type | One end | Other end |
-|---|---|---|---|
-| D1 | **Schottky** (types below) | anode: node | **cathode (band): pump yellow** |
-| R5 | 10 kOhm, 1/4 W | 3V3 | node |
-| C1 | 1 nF ceramic, 50 V (C0G or X7R) | node | GND |
-| R4 | 1 kOhm, 1/4 W | node | GPIO11 |
-
-Why each part is there:
-
-- **D1** (BAT85 / BAT43 / BAT46 in DO-35 glass, or 1N5819 / SS14) lets FG only
-  pull the node low. A high of 5 V or 12 V reverse-biases it, so the pin never
-  sees more than 3.3 V.
-- **R5** is the pull-up: an open-collector FG needs one, and a push-pull FG
-  doesn't mind it. 0.33 mA when FG is low.
-- **C1** gives, with R5, 10 us of filtering against the 25 kHz PWM in the same
-  cable (the PCNT's 10 us glitch filter, `PUMP_TACH_GLITCH_NS`, does the rest).
-- **R4** limits the current into the pin's clamp diodes when a spike on the long
-  wire drives the node below GND. No DC flows through it.
-
-Levels in each situation:
-
-| Situation | Yellow wire | D1 | GPIO11 | Counted |
-|---|---|---|---|---|
-| FG low | ~0..0.3 V | conducts, 0.33 mA | ~0.3..0.6 V = low | yes, the falling edge |
-| FG high, open collector | floats | off | 3.3 V through R5 | - |
-| FG high, push-pull 5 V or 12 V | 5 / 12 V | reverse-biased, blocks | 3.3 V | - |
-| Yellow wire broken, pump unpowered or dead | - | off | 3.3 V, steady | no pulses |
-| ESP32 unpowered, pump running | toggling | off whenever FG is high | 0 V | - |
-
-- FG low: the pump's output transistor is on. The S3's VIL max is 0.82 V.
-- Yellow wire broken, pump unpowered or dead: no pulses mean STALL / NO TACH.
-- ESP32 unpowered, pump running: nothing feeds the dead 3V3 rail.
-
-- **Why a Schottky:** a 1N4148 drops ~0.6 V at 0.33 mA. That puts the low level
-  at ~0.8 V, right at the S3's VIL limit. A Schottky drops ~0.25 V.
-- **Pins:** GP11 (front edge, next to GP10). Never a strapping pin (0/3/45/46):
-  an FG holding one low at reset can block download mode, and `config.h` refuses
-  them. `-DPIN_PUMP_TACH=-1` builds without a tach.
-- **Placement and cable:** mount the stage at the dashboard end next to the PWM
-  stage. Run yellow, white and black together as one cable to the pump, away
-  from the motor phase cables. For a run longer than ~2 m, or a noisy boat, use
-  a shielded cable with the shield on GND at the dashboard end only.
-
-**Bench checks before the first run:**
-
-1. Meter diode test across D1, red probe on the anode (node side): 0.15..0.35 V.
-   Reversed: open. Anything else means it is in backwards or it is not a
-   Schottky.
-2. Dashboard powered, yellow end free: GPIO11 reads 3.3 V. Touch the free end to
-   GND: below 0.7 V. The PUMP log line's `pulses=` counter goes up with each
-   touch (a touch may count several bounces).
-3. Pump on 12 V with yellow disconnected: measure the yellow wire against black.
-   ~0 V means open collector without a pull-up; ~half the supply, or a Hz
-   reading, means push-pull or a pull-up of its own. All are fine with this
-   stage. A meter with a Hz range shows rpm x `PUMP_TACH_PPR` / 60.
-
 ### Pins to leave alone
 
 - **GPIO19, 20:** USB D-/D+: the USB-Serial/JTAG console
@@ -873,7 +526,7 @@ Levels in each situation:
 - **GPIO0:** BOOT button, boot-mode strapping. Usable as the screen button
   (`-DPIN_BUTTON=0`) because the level is only latched at reset.
 - **GPIO3, 45, 46:** the S3's other strapping pins. `config.h` refuses all four
-  for the dead-man cut and the pump pins. GPIO3 only selects the JTAG source
+  for the dead-man cut. GPIO3 only selects the JTAG source
   when the `STRAP_JTAG_SEL` eFuse is burned (it is not from the factory), so the
   CAN / VESC TX output there is fine.
 - **GPIO21:** the on-board WS2812 (`PIN_LED`).
@@ -1007,18 +660,6 @@ Details:
   - The averages (id/iq, vd/vq, Iavg) are read-and-reset on the VESC, i.e.
     averages since the previous read by any client, so with VESC Tool polling at
     the same time their windows shrink.
-- **Temperature limits:** for the coolant pump (section 7) one poll slot at
-  link-up, and every `VESC_MCCONF_REFRESH_MS` (10 min) after, carries
-  `COMM_GET_MCCONF` (`[CAN_OWN_ID, 0, 14]`) instead.
-  - It is as read-only as the rest: the VESC copies its motor configuration into
-    the reply and nothing else.
-  - The ~480-byte answer arrives as ~76 `FILL_RX_BUFFER(_LONG)` frames in ~25 ms
-    (hence `CAN_RX_QUEUE_LEN` 128); the dashboard keeps only
-    `l_temp_fet_start/end`, `l_temp_motor_start/end` and `l_temp_accel_dec`.
-  - A timeout or broken reply is retried after `VESC_MCCONF_RETRY_MS` (10 s) and
-    never counts towards the GET_VALUES back-off.
-  - Over UART (section 3b) the same request is the 6-byte frame `02 01 0E ...`,
-    its ~42 ms reply allowed `VESC_MCCONF_TIMEOUT_MS` (300 ms).
 - **Firmware:** `COMM_GET_VALUES_SELECTIVE` exists from FW 3.42; the status byte
   (mask bit 21) from FW 5.03.
   - Older firmware answers 41 bytes, which is accepted (the status keeps 0) with
@@ -1845,17 +1486,16 @@ in `src/u8g2_hal_idf.cpp`):
 Only the three referenced fonts are linked (~4.7 KB of flash); the rest of the
 U8g2 font file costs nothing. A row of small text is 21 characters wide.
 
-Nine screens, paged by the button (section "Button" below); the detail screens
-carry their page number `n/9` in the title bar, and SYS is always the last one. A build without the pump
-(`PIN_PUMP_PWM -1`) has no PUMP page, and one with `TOTALS_ENABLE 0` no TOTALS
-page: one screen less each.
+Eight screens, paged by the button (section "Button" below); the detail screens
+carry their page number `n/8` in the title bar, and SYS is always the last one.
+A build with `TOTALS_ENABLE 0` has no TOTALS page: one screen less.
 
 All value fields are fixed-width cells; `--` means stale or never received.
 
 ```
- MAIN (screen 1)           EFFICIENCY (2/9)          VESC 1/2 (3/9)
+ MAIN (screen 1)           EFFICIENCY (2/8)          VESC 1/2 (3/8)
  +---------------------+   +---------------------+   +---------------------+
- |   6.2   12:34 3D 9sv|   |[EFFICIENCY      2/9]|   |[VESC 1/2        3/9]|
+ |   6.2   12:34 3D 9sv|   |[EFFICIENCY      2/8]|   |[VESC 1/2        3/8]|
  | (24 px) VESC 74     |   |now 101 Wh/NM        |   |LAST OT_FET 34s      |
  |         kn          |   |avg 98.5 Wh/NM       |   |Vin 48.2   Ibat 12.4 |
  |---------------------|   |dist 6.10  601Wh     |   |Imot 35    Duty 45%  |
@@ -1865,27 +1505,27 @@ All value fields are fixed-width cells; `--` means stale or never received.
  |RPM   2350 WH   605.7|   +---------------------+   +---------------------+
  +---------------------+
 
- VESC 2/2 (4/9)            PUMP (5/9)                GNSS (6/9)
+ VESC 2/2 (4/8)            GNSS (5/8)                TOTALS (6/8)
  +---------------------+   +---------------------+   +---------------------+
- |[VESC 2/2        4/9]|   |[PUMP            5/9]|   |[GNSS            6/9]|
- |Tmos 45.1  Iin 12.4  |   |RUN 20% turning      |   |3D 9sv     pDOP 1.5  |
- |Id 0.3     Iq 34.9   |   |Tmot 32.1  tgt 66.0  |   |59.43701N 24.75368E  |
- |Vd 1.23    Vq 23.45  |   |Tfet 45.3  tgt 66.0  |   |Alt 12.3m  hAcc 2.1m |
- |Tach 12345 Abs 23456 |   |Lim M85/100 F85/100  |   |Spd 6.2    sAcc 0.30 |
- |St OK      id 74     |   |dec 0.15   3450rpm   |   |Hdg 123.4  vAcc 3.0m |
- |AhC 0.098  WhC 4.7   |   |err -20.7  int 0.0   |   |2026-09-06 12:34:56Z |
+ |[VESC 2/2        4/8]|   |[GNSS            5/8]|   |[TOTALS          6/8]|
+ |Tmos 45.1  Iin 12.4  |   |3D 9sv     pDOP 1.5  |   |motor      1234.5 h  |
+ |Id 0.3     Iq 34.9   |   |59.43701N 24.75368E  |   |powered    1502.3 h  |
+ |Vd 1.23    Vq 23.45  |   |Alt 12.3m  hAcc 2.1m |   |dist       4321.0 NM |
+ |Tach 12345 Abs 23456 |   |Spd 6.2    sAcc 0.30 |   |energy     812.40kWh |
+ |St OK      id 74     |   |Hdg 123.4  vAcc 3.0m |   |this boot  mot 1h02m |
+ |AhC 0.098  WhC 4.7   |   |2026-09-06 12:34:56Z |   |SAVED 0M12S AGO      |
  +---------------------+   +---------------------+   +---------------------+
 
- TOTALS (7/9)              PEAKS (8/9)               SYS (9/9)
- +---------------------+   +---------------------+   +---------------------+
- |[TOTALS          7/9]|   |[PEAKS           8/9]|   |[SYS 0.1.0       9/9]|
- |motor      1234.5 h  |   |Spd 14.2kn           |   |up 1h23m   btn 12    |
- |powered    1502.3 h  |   |P 5980W    RPM 3000  |   |heap 250k  min 240k  |
- |dist       4321.0 NM |   |Ibat 123.4 Imot 235  |   |CAN RUN    T0 R0     |
- |energy     812.40kWh |   |Tfet 65.2  Tmot 72.1 |   |GNSS RUN 115200 34.10|
- |this boot  mot 1h02m |   |                     |   |ubx 1234/0 rd 0      |
- |SAVED 0M12S AGO      |   |SINCE BOOT           |   |rst POWERON lock 0   |
- +---------------------+   +---------------------+   +---------------------+
+ PEAKS (7/8)               SYS (8/8)
+ +---------------------+   +---------------------+
+ |[PEAKS           7/8]|   |[SYS 0.1.0       8/8]|
+ |Spd 14.2kn           |   |up 1h23m   btn 12    |
+ |P 5980W    RPM 3000  |   |heap 250k  min 240k  |
+ |Ibat 123.4 Imot 235  |   |CAN RUN    T0 R0     |
+ |Tfet 65.2  Tmot 72.1 |   |GNSS RUN 115200 34.10|
+ |                     |   |ubx 1234/0 rd 0      |
+ |SINCE BOOT           |   |rst POWERON lock 0   |
+ +---------------------+   +---------------------+
 ```
 
 ### Screens in detail
@@ -1995,50 +1635,6 @@ Polled values, `VESC_EXT_STALE_MS` window:
 - status `St OK` / `TIMEOUT` (no control input, timeout brake active) / `KILLSW`
   / `TO+KILL` and the controller id from the reply;
 - charged Ah / Wh.
-
-#### PUMP
-
-`PUMP_ENABLE`, section 7 "Coolant pump".
-
-- The pump task's mode, commanded duty and reason (`RUN 62% warm`,
-  `RUN 20% turning`, `RUN 20% after-run`, `OFF 0% cool`, `OFF 0% no data`,
-  `FULL 100% derating`, `FULL 100% stalled`, `FULL 100% no tach`,
-  `BLIND 100% no link`, `FORCED 30% forced`, `FAULT 100% pwm setup`; `--` while
-  the task is silent).
-- Motor and MOSFET temperature (`--` stale, `n/a` no sensor) against their
-  targets.
-- The VESC limits in use, `Lim M<motor start>/<end> F<MOSFET start>/<end>`.
-- `dec` = `l_temp_accel_dec`, and next to it the pump's speed from the tach:
-  `3450rpm` (`~` while the 2 s window is still filling), or `STALL` / `NO TACH`
-  / `RUNS AT 0%` / `tach ERR` (section 7, "The tach").
-  - Without a tach (`PIN_PUMP_TACH -1`) that place says where the limits came
-    from:
-    - `VESC 6.06` = read from a 6.06 firmware;
-    - `DEF wait` = the `PUMP_DEFAULT_*` values until the first answer;
-    - `DEF new FW` = a firmware whose layout this build does not know;
-    - `DEF bad lim` / `DEF bad rep`;
-    - `DEF cfg` = not read at all.
-  - With a tach the source is in the PUMP log line (`lim VESC(6.06)` /
-    `lim DEF...`).
-- Last row: the loop's error (C over target, the worse sensor) and its integral
-  term.
-
-#### Pump alarm
-
-An overlay, with a tach. While the tach says `STALL` or `NO TACH` it replaces
-whatever page is shown:
-
-- `PUMP STALLED 12s` (or `NO PUMP TACH SIGNAL`);
-- the duty and the rpm;
-- `forced to 100%`;
-- what to check (`chk fuse/plug/hose`, or `chk FG wire / diode`);
-- `motor may derate`;
-- `PRESS BTN: DISMISS`.
-
-A short press dismisses it and does nothing else; a long press dismisses it and
-goes back to MAIN. The next stall brings it back.
-
-Only the dead-man's alarm and the update-mode screens rank above it.
 
 #### GNSS
 
@@ -2189,13 +1785,11 @@ automatic return to MAIN that long after the last button event.
 
 Every press counts (`btn` on the SYS screen, `btn=` in the SYS log line; a
 double click is two), and every gesture restores the contrast if the panel was
-dimmed and restarts the idle timer. On the pump alarm a short press or a double
-click only dismisses the alarm.
+dimmed and restarts the idle timer.
 
 A screen change is drawn immediately, not at the next tick, and logged as
-`display: screen 1 (EFF), short press` (screen indices 0..8 = MAIN, EFF, VESC
-1/2, VESC 2/2, PUMP, GNSS, TOTALS, PEAKS, SYS, one fewer each without the pump
-or the totals; reasons: `short press`, `double click`, `long press`,
+`display: screen 1 (EFF), short press` (screen indices 0..7 = MAIN, EFF, VESC
+1/2, VESC 2/2, GNSS, TOTALS, PEAKS, SYS, one fewer without the totals; reasons: `short press`, `double click`, `long press`,
 `auto-return`).
 
 The button works even while no panel answers.
@@ -2318,7 +1912,7 @@ More on each:
   tag address that never matches leaves the switch in `NO TAG` for ever.
 - **`deadman_uart`:** the `deadman` build with the VESC on its COMM-header UART
   instead of CAN (section 3b): no transceiver; App to Use must include UART.
-- **`demo`:** `DISPLAY_DEMO=1` on top of the default env: all nine screens and
+- **`demo`:** `DISPLAY_DEMO=1` on top of the default env: all eight screens and
   the dead-man row with synthetic data, dimming after 20 s; no BLE.
 - **`menuconfig`:** works on the env's generated `sdkconfig`; put lasting
   changes into `sdkconfig.defaults`.
@@ -2326,11 +1920,11 @@ More on each:
 
 ### Host tests
 
-`pio test -e native` runs the host unit tests in twelve directories
+`pio test -e native` runs the host unit tests in eleven directories
 (`test/test_vesc`, `test/test_vesc_getvalues`, `test/test_vesc_uart`,
-`test/test_vesc_mcconf`, `test/test_ubx`, `test/test_trip`,
-`test/test_display_strings_oled`, `test/test_deadman`, `test/test_ble_addr`,
-`test/test_pump`, `test/test_pump_tach`, `test/test_totals`; 290 test cases).
+`test/test_ubx`, `test/test_trip`, `test/test_display_strings_oled`,
+`test/test_button`, `test/test_deadman`, `test/test_ble_addr`,
+`test/test_peaks`, `test/test_totals`; 255 test cases).
 They cover:
 
 - STATUS decoder;
@@ -2344,12 +1938,6 @@ They cover:
 - the dead-man state machine (arming, enrolment of two tags, timeout, latch and
   reset, no radio, the closed loop);
 - BLE address parsing;
-- the temperature limits out of a `COMM_GET_MCCONF` reply for every known
-  firmware layout and the read scheduler;
-- the pump controller (targets, modes, start/stop, PI loop, anti-windup,
-  bumpless transfers, the stall duty);
-- the pump's tach (rpm window, spin-up and spin-down, STALL / NO TACH / RUNS AT
-  0%, the alarm count);
 - all OLED screens and overlays;
 - the update-mode entry gate;
 - the clock arithmetic.
@@ -2363,7 +1951,7 @@ line continues the one above.
 ```
 I (1512) main: vesc-dashboard 0.1.0 (built Sep  7 2026 19:35:02)
     board=Waveshare ESP32-S3-Zero cores=2 app=1 radio=0 reset=POWERON
-I (1513) main: cfg CAN : tx=3 rx=2 500 kbit/s mode=NORMAL(ack+poll) rxq=128
+I (1513) main: cfg CAN : tx=3 rx=2 500 kbit/s mode=NORMAL(ack+poll) rxq=64
     vesc_id=-1 poles=10 poll=1000 ms own_id=120
 I (1514) main: cfg OLED: sda=8 scl=9 rst=10 addr=0x3C i2c=400000 Hz 128x64
     rot=0 period=250 ms dim_after=600000 ms
@@ -2374,7 +1962,7 @@ I (1520) totals: totals: motor=1234.5h powered=1502.3h dist=8002.5km
     net=812.40kWh (drawn 830000Wh, regen 17600Wh) (record v1)
 I (1530) can: CAN: node enabled: mode=NORMAL (ACK, transmits only
     GET_VALUES_SELECTIVE polls) bitrate=500k sample_point=800 permill
-    single-shot tx=GPIO3 rx=GPIO2 rx_queue=128 tx_queue=4 poll=1000 ms
+    single-shot tx=GPIO3 rx=GPIO2 rx_queue=64 tx_queue=4 poll=1000 ms
     own_id=120 mask=0x003EC03C
 I (1535) gnss: GNSS: UART1 RX=GPIO4 TX=GPIO5 ring=2048 B, first baud 115200,
     target baud 115200, rate 200 ms
@@ -2382,25 +1970,12 @@ I (1540) oled: OLED: button on GPIO7 (active low, pull-up, debounce 30 ms,
     long press 1500 ms, auto-return 0 ms)
 I (1575) oled: OLED: init ok (SSD1309 128x64, I2C 0x3C @ 400000 Hz,
     sda=8 scl=9 rst=10)
-I (1600) pump: pump started: GPIO6 25000 Hz 10 bit inverted, min 20 %,
-    blind 100 %, Kp 8.0 Ki 0.10 Kd 0.0, target = derating start - 10 C,
-    limits from the VESC (COMM_GET_MCCONF)
-I (1601) pump: tach on GPIO11: 1 pulse(s)/rev, stall below 200 rpm for
-    5000 ms after a 3000 ms spin-up -> full duty, glitch filter 10000 ns
-I (1611) main: started: can=1 gnss=1 display=1 trip=1 ble=0 deadman=0 pump=1
+I (1611) main: started: can=1 gnss=1 display=1 trip=1 ble=0 deadman=0
 I (1612) trip: trip: task started (period 200 ms, window 10 s, unit Wh/km,
     min speed 500 mm/s)
-I (1640) oled: OLED: task started (poll 20 ms, frame 250 ms, 9 screens,
+I (1640) oled: OLED: task started (poll 20 ms, frame 250 ms, 8 screens,
     button GPIO7, auto-return 0 ms, demo=0)
 I (1650) can: VESC: locked onto controller id 74
-I (1700) pump: pump OFF (no data): motor -- C, MOSFET -- C
-I (1700) pump: pump targets: motor 66.0 C, MOSFET 66.0 C (the VESC derates
-    from 76.0 / 76.0 C; limits PUMP_DEFAULT_*)
-I (2690) pump: VESC temp limits (mcconf FW 6.06): motor 85/100 C,
-    MOSFET 85/100 C, accel_dec 0.15 -> the VESC derates from motor 76.0 /
-    MOSFET 76.0 C
-I (3200) pump: pump targets: motor 66.0 C, MOSFET 66.0 C (the VESC derates
-    from 76.0 / 76.0 C; limits read from the VESC)
 I (5000) can: VESC id=74 frames=212 other=0
     | erpm=0 rpm=0 duty=0.000 Im=0.0A(0.0)
     | Iin=0.2A(0.2) Vin=50.1V(50.1) P=10W | Tfet=41.0C Tmot=n/a | ...
@@ -2473,8 +2048,7 @@ its own:
    powered for a minute after an update.
 
 **What runs in update mode.** Update mode starts nothing but the display, the
-button and the Wi-Fi: no VESC link, no GNSS, no trip, no BLE, no pump task (the
-pump is held stopped).
+button and the Wi-Fi: no VESC link, no GNSS, no trip, no BLE.
 
 In a dead-man build **the cut is held** (ADC2 low) from the first milliseconds
 of the update-mode boot until the reboot out of it, because nothing watches the
@@ -2531,8 +2105,8 @@ W (61211) ota: entering update mode: rebooting
 ...
 I (1515) ota: running app0 at 0x010000 (1984 KB slot), image undefined,
     version 8ea95aa, 2 app slots, hold 5000 ms for update mode
-W (1516) main: *** UPDATE MODE: no VESC link, GNSS or BLE, motor cut held,
-    pump stopped; waiting for a firmware upload ***
+W (1516) main: *** UPDATE MODE: no VESC link, GNSS or BLE, motor cut held;
+    waiting for a firmware upload ***
 I (2610) ota: access point up
 W (2650) ota: update mode: join "VESC-DASH-OTA" with passphrase 48213907,
     then open http://192.168.4.1
@@ -2548,192 +2122,6 @@ W (1516) ota: new image on probation: confirmed after 60 s with every task
 W (60100) ota: new image confirmed after 60 s with every task alive:
     rollback cancelled
 ```
-
-### Coolant pump
-
-Every build with `PIN_PUMP_PWM` set (GPIO6; `-DPIN_PUMP_PWM=-1` removes the
-feature) runs the coolant pump from the VESC's motor and MOSFET temperatures
-(wiring: section 2, "Coolant pump").
-
-#### Where the targets come from
-
-The VESC derates on its own configured limits, so the pump aims at those rather
-than at fixed numbers. At every link-up and every 10 minutes after, the link
-task asks the VESC for its motor configuration (`COMM_GET_MCCONF`, section 3)
-and keeps `l_temp_motor_start/end`, `l_temp_fet_start/end` and
-`l_temp_accel_dec`.
-
-The VESC starts cutting **acceleration** current at
-`start - accel_dec * (start - 25)` (`mc_interface.c`), and on a boat all forward
-thrust is acceleration current: with the defaults 85 / 100 / 0.15 the power goes
-from **76 C**, not 85 C. That is the derating point per sensor, and the target
-is `PUMP_TARGET_MARGIN_C` (10 C) below it: 66 C at the defaults.
-
-The serialized config only differs between firmware releases in its encoding of
-these fields, at the same offset since 5.03: `include/vesc_mcconf.h` knows the
-layouts of 5.03, 6.00/6.02, 6.05, 6.06 and 7.00 by their `MCCONF_SIGNATURE`.
-
-A firmware it does not know (the log names the signature), a passive CAN node
-(`VESC_POLL_MS 0`) or `PUMP_LIMITS_FROM_VESC 0` leaves the pump on
-`PUMP_DEFAULT_*` (the VESC's factory 85 / 100 / 0.15); the PUMP screen says
-which (`VESC 6.06` / `DEF ...`).
-
-The LispBM route was considered and dropped: `conf-get` has the motor limits but
-no MOSFET limits.
-
-#### What the pump does
-
-`include/pump_logic.h`, every `PUMP_PERIOD_MS` = 500 ms:
-
-| Mode (reason) | Duty |
-|---|---|
-| `OFF` (`no data`) | 0 |
-| `BLIND` (`no link` / `no sensor`) | `PUMP_BLIND_DUTY_PCT` (100 %) |
-| `FULL` (`derating`) | 100 % |
-| `FULL` (`stalled` / `no tach`) | `PUMP_TACH_STALL_DUTY_PCT` (100 %) |
-| `RUN` (`turning` / `warm` / `after-run`) | PID, `PUMP_MIN_DUTY_PCT` (20 %)..100 % |
-| `OFF` (`cool`) | 0 |
-| `FORCED` | the forced duty |
-| `FAULT` (`pwm setup`) | (100 %) |
-
-When each mode applies:
-
-- **`OFF` (`no data`):** no fresh VESC temperatures since power-up: the VESC is
-  off at the dock.
-- **`BLIND` (`no link` / `no sensor`):** temperatures were seen and then stopped
-  (link lost, VESC switched off), or neither reads plausibly. The dashboard
-  cannot tell whether the motor still works hard, so it errs on the cool side;
-  it stays blind until data returns.
-- **`FULL` (`derating`):** a temperature at or above its derating point: a
-  backstop, the loop is normally there already.
-- **`FULL` (`stalled` / `no tach`):** the pump should run (any of the `RUN`
-  reasons), but the tach says it does not turn ("The tach" below). The start /
-  stop rules still apply: a cool, still motor stops it.
-- **`RUN` (`turning` / `warm` / `after-run`):**
-  - started by the motor turning (fresh rpm above `PUMP_TURNING_RPM`) or a
-    temperature within `PUMP_ON_BAND_C` (15 C) of its target;
-  - stopped only with the motor still, both temperatures more than
-    `PUMP_ON_BAND_C + PUMP_HYST_C` (20 C) below target and `PUMP_MIN_RUN_MS` (60
-    s) after the last reason to run - Kamoer warns that frequent start/stop
-    wears the pump.
-- **`OFF` (`cool`):** otherwise.
-- **`FORCED`:** `PUMP_FORCE_DUTY_PCT` 0..100 (commissioning).
-- **`FAULT` (`pwm setup`):** the LEDC output could not be set up: the pin is
-  released and the hardware runs the pump at full speed.
-
-**The loop** works on one error: the larger of (motor - motor target) and
-(MOSFET - MOSFET target) over the sensors that read plausibly (a motor without
-an NTC reads `n/a` and is left out).
-
-```
-u = PUMP_KP * err + I + PUMP_KD * d(err)/dt
-```
-
-Defaults Kp 8 %/C, Ki 0.1 %/(C s), Kd 0:
-
-- While it is cool the minimum flow holds (`u` below 20 %); 4 C over target
-  gives 32 % at once and another 40 % over 100 s from the integral.
-- The integral stays within 0..100 and stops growing while the duty is pinned at
-  100 % (no windup); coming back from `FULL` or `BLIND` the integral is
-  preloaded so the duty continues from where it was and eases down.
-- A temperature at 0.1 C resolution that changes over minutes needs no D term;
-  raise `PUMP_KD` only with a reason.
-
-#### Commissioning
-
-1. Measure the pump's PWM wire first (section 2), then wire the MOSFET (or
-   BC337) stage. With the ESP32 unplugged and the pump on 12 V, it must run at
-   full speed.
-2. Build with `-DPUMP_FORCE_DUTY_PCT=30` (and 0, 15, 50 ...): the log says
-   `pump FORCED to 30 %`; the pump runs at that speed regardless of
-   temperatures. Note the lowest duty that turns it reliably and set
-   `PUMP_MIN_DUTY_PCT` a few percent above (default 20; `#error` below 12).
-   Remove the override.
-3. Normal build: at link-up the log shows `VESC temp limits (mcconf FW 6.06):
-   motor 85/100 C, MOSFET 85/100 C, accel_dec 0.15 -> the VESC derates from
-   motor 76.0 / MOSFET 76.0 C`; the PUMP page shows `VESC 6.06`. Spin the motor:
-   `pump RUN (turning) at 20 %`.
-4. Pull the CAN or UART plug: within `VESC_STALE_R1_MS` (2 s)
-   `pump BLIND (no link): 100 %`. Plug it back: `RUN` again.
-5. To watch the loop without heating anything, build with a large
-   `PUMP_TARGET_MARGIN_C` (40 puts the target at 36 C) and see the duty follow
-   the temperatures; then go back to 10.
-6. Tach (wiring and bench checks: section 2, "Pump tach (FG)"): build with
-   `-DPUMP_FORCE_DUTY_PCT=100`. After 2 s the PUMP page and the log show a
-   steady rpm. If it is about 6 times what the pump's motor can do, it gives 6
-   pulses per revolution: set `PUMP_TACH_PPR 6`.
-7. Repeat at 15, 20, 30 and 50 % and note the rpm per duty. Set
-   `PUMP_TACH_MIN_RPM` to about a third of the rpm at `PUMP_MIN_DUTY_PCT`. Keep
-   the table: it is the baseline for a later slow / fast check.
-8. Normal build, pump running (spin the motor): pull the yellow wire. About 7 s
-   later (the 2 s window empties, then `PUMP_TACH_STALL_MS`) the log says
-   `pump tach STALL`, the pump alarm comes up and the duty goes to 100 %. A
-   press dismisses it. Plug the wire back: `pump tach OK again` 2 s later.
-9. Pull the pump's fuse while it runs: the same STALL.
-
-#### The tach
-
-`include/pump_tach.h`; `PIN_PUMP_TACH`: GPIO11, `-DPIN_PUMP_TACH=-1` removes
-it.
-
-A PCNT unit counts the FG wire's falling edges. Every tick the pump task turns
-the count into rpm over the last `PUMP_TACH_WINDOW_MS` (2 s), at `PUMP_TACH_PPR`
-(1) pulses per revolution, and judges it against the duty it drove over the
-period before:
-
-- **`OK`:** turning at or above `PUMP_TACH_MIN_RPM` (200) while it should run;
-  still after the spin-down while it is stopped.
-  - What happens: nothing; the rpm on the PUMP page.
-- **(no verdict):** for `PUMP_TACH_SPINUP_MS` (3 s) after a start and
-  `PUMP_TACH_SPINDOWN_MS` (5 s) after a stop, and at a FORCED duty below
-  `PUMP_MIN_DUTY_PCT`.
-  - What happens: the rpm is shown, nothing is judged.
-- **`STALL`:** should run, but below `PUMP_TACH_MIN_RPM` for
-  `PUMP_TACH_STALL_MS` (5 s) after the spin-up: a blocked, unpowered (fuse) or
-  unplugged pump, a dead one, or the FG wire came off. A locked rotor whose
-  driver retries now and then still averages under the minimum.
-  - What happens: `FULL (stalled)` at `PUMP_TACH_STALL_DUTY_PCT` (100 %: the
-    most torque for those retries, and a broken FG wire costs noise, never
-    cooling; 0 = alert only), the pump alarm, a `W` log line.
-  - Over once it turns for `PUMP_TACH_OK_MS` (2 s); RUN then eases down from 100
-    %. Stopping the pump ends it too, and the next start judges again.
-- **`NO TACH`:** the same, but not one pulse since boot: most likely the FG
-  stage or its wire.
-  - What happens: the same, `FULL (no tach)`, an `E` log line.
-- **`RUNS AT 0%`:** still turning `PUMP_TACH_SPINDOWN_MS` after it was commanded
-  to 0 %, for `PUMP_TACH_OK_MS`.
-  - What happens: a `W` log line and the PUMP page only: the PWM stage does not
-    stop it (transistor, pull-up, white wire), so it runs at full speed, the
-    cool side.
-- **`tach ERR`:** the PCNT could not be set up (the `pump: tach:` error at
-  boot).
-  - What happens: no speed and no alarm; the pump control is unaffected.
-
-Every summary line ends with the tach: state, rpm (`~` while the window is still
-filling), the pulse count since boot and the alarm count.
-
-With the duty on the same line that is a record of rpm against duty every 5 s,
-the data a later slow / fast check (a blocked hose, air in the loop) needs. That
-check does not exist yet: Kamoer's driver may hold the speed itself, so a change
-in load may not show in the rpm at all.
-
-The task logs a line every `LOG_PUMP_MS` (5 s) and every mode change:
-
-```
-I (8000) pump: PUMP RUN(turning) 20% Tm=41.5/66.0 Tf=38.0/66.0 err=-24.5 I=0.0
-    | lim VESC(6.06) M85/100 F85/100 dec0.15 reads=1 age=210ms
-    | tach OK rpm=1830 pulses=187 alarms=0
-I (8000) pump: pump tach OK: 1830 rpm at 20 %
-W (61200) pump: pump FULL (stalled) at 100 %: the tach says it does not turn
-W (61200) pump: pump tach STALL: 0 rpm although it should run (blocked,
-    unpowered or unplugged pump, or the FG wire) - duty 100 %
-I (75400) pump: pump tach OK again: 3410 rpm at 100 %
-W (95200) pump: pump BLIND (no link): 100 % until the VESC temperatures
-    are back
-```
-
-Update mode (above) holds the pump stopped: the motor cannot be driven then (the
-cut is held in a dead-man build, and the hold is refused while the motor turns).
 
 ### Troubleshooting
 
@@ -2891,63 +2279,6 @@ Each entry is a symptom, followed by what to check.
     see `reset=`), or the power was cut before it was confirmed: the bootloader
     rolled back. Leave it powered for a minute after an update.
 
-#### Coolant pump
-
-- **Pump runs flat out all the time, PUMP page `BLIND 100% no link`**
-  - The VESC temperatures stopped arriving after they had been seen: CAN or UART
-    link, or the VESC was switched off with the dashboard still powered
-    (intended: the motor may still be hot).
-  - `FAULT 100% pwm setup` = the LEDC output failed, see the `pump:` error at
-    boot.
-  - Full speed with the page saying `OFF` or `RUN 20%`: the stage is wired
-    non-inverting (set `PUMP_PWM_INVERT 0`) or the MOSFET/pull-up is missing.
-- **Pump never runs, PUMP page `OFF 0% no data`**
-  - No VESC temperatures since power-up: the VESC link is down (VESC 1/2
-    `Tfet --`).
-  - `OFF 0% cool` with the motor turning: the rpm is stale or below
-    `PUMP_TURNING_RPM`.
-- **Pump runs at the set duty but does not turn at low duty**
-  - Below the pump's dead band (0..10 % per Kamoer, more on some units): raise
-    `PUMP_MIN_DUTY_PCT` (commissioning step 2).
-- **Pump keeps running after the ride**
-  - Intended: `PUMP_MIN_RUN_MS` (60 s) after the motor last turned, and it holds
-    while a temperature stays inside the `PUMP_HYST_C` band (within 20 C of
-    target).
-- **Pump alarm `PUMP STALLED`, log `pump tach STALL`**
-  - The pump should run but turns below `PUMP_TACH_MIN_RPM`: its fuse and 12 V,
-    its plug, a blocked inlet or outlet, a kinked hose, or the yellow wire. The
-    duty stays at 100 % until it turns again.
-  - Only at low duty: `PUMP_MIN_DUTY_PCT` is below this pump's real start point
-    (commissioning step 2), or `PUMP_TACH_MIN_RPM` is above its speed there
-    (step 7).
-- **Pump alarm `NO PUMP TACH SIGNAL`, log `pump tach NO SIGNAL`**
-  - Not one pulse since boot: the FG stage (D1 backwards, R5 missing: the bench
-    checks in section 2), the yellow wire, or `PIN_PUMP_TACH` is not where the
-    stage is.
-  - No tach wired at all: build with `-DPIN_PUMP_TACH=-1`.
-- **PUMP page `RUNS AT 0%`, log `the PWM stage does not stop it`**
-  - The pump turns while it is commanded off: the PWM stage's transistor, its
-    pull-up or the white wire (section 2). It runs at full speed meanwhile.
-- **PUMP page `tach ERR`**
-  - The PCNT setup failed: the `pump: tach:` error at boot names the step.
-- **PUMP page rpm jumps, or reads far too high**
-  - Noise on the yellow wire: run it with the black one and away from the motor
-    phases, check C1, raise `PUMP_TACH_GLITCH_NS` (up to 12000).
-- **PUMP page `DEF new FW` (with a tach: the PUMP log line's
-  `lim DEF(sig ...)`), log
-  `VESC mcconf signature 0x... is no firmware layout this build knows`**
-  - VESC firmware newer (or older) than the table in `include/vesc_mcconf.h`:
-    the pump uses `PUMP_DEFAULT_*`.
-  - Add the signature from that release's `confgenerator.h` with the encoding of
-    its `l_temp_*` fields (`confgenerator.c`).
-- **PUMP page `DEF wait` for good (with a tach: `lim DEF` in the PUMP log line),
-  log `no complete answer to COMM_GET_MCCONF` every 10 s**
-  - Over CAN: `CAN: RX queue full` / `rxmiss` = the 76-frame reply overflowed
-    the queue (raise `CAN_RX_QUEUE_LEN`).
-  - Over UART: raise `VESC_MCCONF_TIMEOUT_MS`.
-  - `DEF cfg` = the read is off (`VESC_POLL_MS 0`, `CAN_LISTEN_ONLY` or
-    `PUMP_LIMITS_FROM_VESC 0`).
-
 #### Lifetime totals
 
 - **TOTALS `NVS ERROR: RAM ONLY`, log `totals: NVS unavailable` or
@@ -3024,7 +2355,7 @@ inherited `board_build.cmake_extra_args`.
 Compile-time checks stop you:
 
 - from using the USB pins 19/20 or the flash / PSRAM pins 26..37;
-- from a dead-man cut, pump PWM or pump tach on a strapping pin (0/3/45/46);
+- from a dead-man cut on a strapping pin (0/3/45/46);
 - from sharing a GPIO between two peripherals (the button pin takes part;
   `PIN_OLED_RST` is checked separately because it may be -1);
 - from an unsupported CAN bitrate;
@@ -3142,20 +2473,6 @@ Compile-time checks stop you:
   `TOTALS_SAVE_IDLE_S`, `TOTALS_MIN_GAP_S`, `TOTALS_RETRY_S`,
   `TOTALS_MOTOR_PRESET_H`, `LOG_TOTALS_MS` (0 = off).
 
-**Coolant pump** (section 7)
-
-- `PIN_PUMP_PWM` (-1 = no pump), `PUMP_PWM_FREQ_HZ`, `PUMP_PWM_INVERT`,
-  `PUMP_PWM_RES_BITS`, `PUMP_MIN_DUTY_PCT`, `PUMP_BLIND_DUTY_PCT`,
-  `PUMP_FORCE_DUTY_PCT`, `PUMP_PERIOD_MS`, `PUMP_KP` / `PUMP_KI` / `PUMP_KD` /
-  `PUMP_D_ALPHA`, `PUMP_TARGET_MARGIN_C`, `PUMP_ON_BAND_C`, `PUMP_HYST_C`,
-  `PUMP_MIN_RUN_MS`, `PUMP_TURNING_RPM`, `PUMP_LIMITS_FROM_VESC`,
-  `PUMP_DEFAULT_*`, `VESC_MCCONF_TIMEOUT_MS` / `_RETRY_MS` / `_REFRESH_MS`.
-- The tach: `PIN_PUMP_TACH` (-1 = no tach), `PUMP_TACH_PPR`,
-  `PUMP_TACH_MIN_RPM`, `PUMP_TACH_WINDOW_MS`, `PUMP_TACH_SPINUP_MS`,
-  `PUMP_TACH_STALL_MS`, `PUMP_TACH_SPINDOWN_MS`, `PUMP_TACH_OK_MS`,
-  `PUMP_TACH_STALL_DUTY_PCT` (0 = alert only), `PUMP_TACH_GLITCH_NS`.
-- `TASK_PRIO_PUMP`, `PUMP_TASK_STACK`, `HB_MAX_PUMP_MS`, `LOG_PUMP_MS`.
-
 **Tasks / watchdog / logging**
 
 - `TASK_PRIO_CAN`, `TASK_PRIO_GNSS`, `TASK_PRIO_DISP`, `WDT_TIMEOUT_MS`,
@@ -3224,27 +2541,11 @@ Compile-time checks stop you:
     but a hung dashboard silently removes the BLE layer for up to
     `WDT_TIMEOUT_MS`, and a reboot releases a latched cut.
   - It is not a certified man-overboard device and does not replace the lanyard.
-- **UART build.** The UART build (section 3b) transmits exactly two things, both
-  from `poll_tick()` in `src/uart_vesc.cpp` (the only `uart_write_bytes` call
-  there): the 6-byte `COMM_GET_VALUES` request every `VESC_POLL_MS`, and with
-  the pump the 6-byte `COMM_GET_MCCONF` at link-up and every 10 minutes.
-  - Both are read-only and neither resets the VESC's control timeout, and the
-    TWAI driver is not linked at all.
-  - On CAN the pump's `COMM_GET_MCCONF` goes through the same single
-    `twai_node_transmit` call.
-- **Coolant pump.** The coolant pump (section 7) is the second output the board
-  drives, and like the dead-man's it fails towards the safe side: whenever the
-  firmware is not actively driving `PIN_PUMP_PWM` (no power, reset, crash, a
-  hung task until the watchdog reboot, failed PWM setup) the MOSFET stage's
-  pull-down runs the pump at full speed.
-  - Software that loses the VESC temperatures after seeing them does the same
-    (`BLIND`).
-  - With the tach, a pump that should run but does not turn is no longer silent:
-    `STALL` / `NO TACH` raise the pump alarm and set `PUMP_TACH_STALL_DUTY_PCT`
-    (100 %), so a broken tach wire costs pump noise, never cooling.
-  - The tach input only reads; nothing about it can stop the pump.
-  - It is still a dashboard function, not a protection: the VESC's own
-    temperature derating and cut-off stay in charge of the motor.
+- **UART build.** The UART build (section 3b) transmits exactly one thing: the
+  6-byte `COMM_GET_VALUES` request every `VESC_POLL_MS`, from `poll_tick()` in
+  `src/uart_vesc.cpp` (the only `uart_write_bytes` call there). It is read-only
+  and does not reset the VESC's control timeout, and the TWAI driver is not
+  linked at all.
 - **BLE radio.** The radio of the dead-man builds (section 5) only listens:
   NimBLE runs in the observer role with a passive scan, so the board never
   advertises, never connects and transmits nothing over BLE (a passive scan
@@ -3315,9 +2616,6 @@ Compile-time checks stop you:
 - `CAN_PACKET_PING` / `PONG` discovery so polling can start on a VESC that
   broadcasts no status frames without pinning `VESC_CAN_ID`, and answering pings
   so the board shows up in VESC Tool's CAN scan.
-- A slow / fast check for the pump against a measured rpm-vs-duty baseline (a
-  blocked hose, air in the loop), once the logged rpm shows that this pump's
-  speed actually moves with load.
 - Burn-in mitigation beyond dimming: `DISPLAYOFF` (0xAE) after a long idle, or
   shifting the layout by a pixel every few minutes.
 - Deep sleep and the LP-UART for the GNSS receiver.
